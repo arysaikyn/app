@@ -147,123 +147,149 @@
 
 // MARK: - Permanent topic snooze
 //
-// X snoozes topics client-side: the For You sheet stores topic IDs with a
-// 24-hour expiry (snoozeTopicsMenuQuery lists the topics) and every
-// HomeTimeline request sends them as negated topicIds. The server never
-// sees the duration. Re-asserting the expiry far in the future from these
-// two call sites makes a snooze effectively permanent while the setting
-// is on; turning the setting off restores stock behaviour.
+// X 12.53 stores the snooze/filter choice in the account-scoped
+// TFSAccountUserDefaults suite (NOT NSUserDefaults.standardUserDefaults):
+//   topic_filtered_timeline_topic_id, country_filtered_timeline_country_code,
+//   filtered_timeline_activated_at (NSDate), ranked_following_selected (BOOL).
+// Expiry is not a date check in the provider. The pure-Swift
+// HomeTimelineFilterAutoResetCoordinator clears those keys once
+// activated_at + reset period (co_timeline_reset_period_minutes, default
+// 1440 min = 24h) has passed, or on background/foreground if the
+// background-reset switch is on. Making the period effectively infinite
+// and disabling the background/start resets therefore makes a snooze
+// permanent while the setting is on. Turning the setting off restores
+// stock behaviour; we never rewrite the stored activation date.
+//
+// Three layers, so every read path is covered:
+//   1. Feature-switch rules (FeatureSwitchRules.m): the three reset
+//      switches are forced when the toggle is on. This covers every
+//      boolForKey:/integerForKey: reader of those keys.
+//   2. Direct getter overrides below: TwitterHomeFeatures and
+//      THFHomeTimelineFilterStateProvider reset getters. This covers
+//      Swift callers that bypass the feature-switch objects.
+//   3. Storage-layer date override: filtered_timeline_activated_at /
+//      topic_filtered_timeline_topic_id /
+//      country_filtered_timeline_country_code reads on
+//      TFSAccountUserDefaults return values that cannot be expired,
+//      even if a reset still fired with the stock period.
 
-// Far-future expiry (~100 years). Fresh snoozes are written with this
-// value, and expired stock snoozes are extended when read.
-static NSDate* NFBPermaSnoozeExpiry(void) {
+// ~100 years in minutes. Int32-safe (2.1e9 max); 52,560,000 << limit.
+// Even if the config later clamps, this dwarfs the stock 1440.
+static const NSInteger kNFBPermaSnoozeResetMinutes = 52560000;
+
+static BOOL NFBPermaSnoozeEnabled(void) {
+    return [BHTSettings boolForKey:@"perma_snooze_topics"];
+}
+
+static BOOL NFBPermaSnoozeDebug(void) {
+    return [BHTSettings boolForKey:@"perma_snooze_debug"];
+}
+
+static NSDate* NFBPermaSnoozeFarFuture(void) {
     return [NSDate dateWithTimeIntervalSinceNow:3155760000.0];
 }
 
-static BOOL NFBTopicSnoozeIsExpired(id entry) {
-    if (![entry isKindOfClass:[NSDictionary class]]) {
-        return NO;
-    }
-    NSDictionary* dict = (NSDictionary*)entry;
-    id expires = dict[@"expiresAt"] ?: dict[@"expiry"] ?: dict[@"expires"];
-    if ([expires isKindOfClass:[NSDate class]]) {
-        return [(NSDate*)expires timeIntervalSinceNow] < 0;
-    }
-    if ([expires isKindOfClass:[NSNumber class]]) {
-        NSTimeInterval value = [(NSNumber*)expires doubleValue];
-        // Seconds since 1970, or milliseconds since 1970.
-        if (value > 1e12) {
-            value /= 1000.0;
-        }
-        return value < [[NSDate date] timeIntervalSince1970];
-    }
-    if ([expires isKindOfClass:[NSString class]]) {
-        NSDateFormatter* iso = [[NSDateFormatter alloc] init];
-        iso.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
-        iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss.SSSZ";
-        NSDate* parsed = [iso dateFromString:(NSString*)expires];
-        if (!parsed) {
-            iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZ";
-            parsed = [iso dateFromString:(NSString*)expires];
-        }
-        return parsed ? [parsed timeIntervalSinceNow] < 0 : NO;
-    }
-    return NO;
+static BOOL NFBPermaSnoozeIsTopicKey(id key) {
+    return [key isKindOfClass:[NSString class]] &&
+           [(NSString*)key isEqualToString:@"topic_filtered_timeline_topic_id"];
 }
 
-static id NFBExtendSnoozeEntry(id entry) {
-    if (![entry isKindOfClass:[NSDictionary class]]) {
-        return entry;
-    }
-    NSMutableDictionary* copy = [(NSDictionary*)entry mutableCopy];
-    NSDate* farFuture = NFBPermaSnoozeExpiry();
-    for (NSString* key in @[ @"expiresAt", @"expiry", @"expires", @"endDate", @"until" ]) {
-        id existing = copy[key];
-        if (!existing) {
-            continue;
-        }
-        if ([existing isKindOfClass:[NSDate class]]) {
-            copy[key] = farFuture;
-        } else if ([existing isKindOfClass:[NSNumber class]]) {
-            NSTimeInterval value = [(NSNumber*)existing doubleValue];
-            copy[key] = @(value > 1e12 ? [farFuture timeIntervalSince1970] * 1000.0
-                                       : [farFuture timeIntervalSince1970]);
-        } else if ([existing isKindOfClass:[NSString class]]) {
-            NSISO8601DateFormatter* iso = [[NSISO8601DateFormatter alloc] init];
-            copy[key] = [iso stringFromDate:farFuture];
-        }
-    }
-    return copy;
+static BOOL NFBPermaSnoozeIsCountryKey(id key) {
+    return [key isKindOfClass:[NSString class]] &&
+           [(NSString*)key isEqualToString:@"country_filtered_timeline_country_code"];
 }
 
-// The snooze sheet writes {topicId, expiresAt} entries and reads them
-// back through NSUserDefaults. Extend the expiry on both paths so a
-// snooze picked in the sheet never lapses.
-// Debug: enable the perma_snooze_debug toggle to log every matching
-// write/read to the device console. Remove before shipping.
-%hook NSUserDefaults
+static BOOL NFBPermaSnoozeIsActivatedAtKey(id key) {
+    return [key isKindOfClass:[NSString class]] &&
+           [(NSString*)key isEqualToString:@"filtered_timeline_activated_at"];
+}
 
-- (void)setObject:(id)value forKey:(NSString*)key {
-    BOOL keyMatches = [key localizedCaseInsensitiveContainsString:@"snooze"];
-    if (keyMatches && [BHTSettings boolForKey:@"perma_snooze_debug"]) {
-        NSLog(@"[NFBPermaSnooze] setObject key=%@ valueClass=%@ count=%lu first=%@",
-              key,
-              [value class],
-              [value isKindOfClass:[NSArray class]] ? (unsigned long)[value count] : 0UL,
-              [value isKindOfClass:[NSArray class]] && [value count] > 0 ? [value firstObject] : (id)@"<none>");
-    }
-    if ([BHTSettings boolForKey:@"perma_snooze_topics"] &&
-        keyMatches &&
-        [value isKindOfClass:[NSArray class]]) {
-        NSMutableArray* extended = [NSMutableArray arrayWithCapacity:[value count]];
-        for (id entry in value) {
-            [extended addObject:NFBExtendSnoozeEntry(entry)];
+// Layer 2a: feature getters.
+%hook TwitterHomeFeatures
+
+- (NSInteger)filteredTimelineResetPeriodMinutes {
+    return NFBPermaSnoozeEnabled() ? kNFBPermaSnoozeResetMinutes : %orig;
+}
+
+- (BOOL)isFilteredTimelineResetOnAppBackgroundEnabled {
+    return NFBPermaSnoozeEnabled() ? NO : %orig;
+}
+
+- (BOOL)isFilteredTimelineShowAutoResetTextEnabled {
+    // Hide the "resets in …" countdown while permanent. Cosmetic only.
+    return NFBPermaSnoozeEnabled() ? NO : %orig;
+}
+
+%end
+
+// Layer 2b: provider getters (the coordinator is fed from here).
+%hook THFHomeTimelineFilterStateProvider
+
+- (NSInteger)resetPeriodMinutes {
+    return NFBPermaSnoozeEnabled() ? kNFBPermaSnoozeResetMinutes : %orig;
+}
+
+- (void)handleDidEnterBackground {
+    if (NFBPermaSnoozeEnabled()) {
+        if (NFBPermaSnoozeDebug()) {
+            NSLog(@"[NFBPermaSnooze] handleDidEnterBackground suppressed");
         }
-        value = extended;
+        return;
     }
     %orig;
 }
 
-- (id)objectForKey:(NSString*)key {
-    id value = %orig;
-    BOOL keyMatches = [key localizedCaseInsensitiveContainsString:@"snooze"];
-    if (keyMatches && [BHTSettings boolForKey:@"perma_snooze_debug"]) {
-        NSLog(@"[NFBPermaSnooze] objectForKey key=%@ valueClass=%@ count=%lu first=%@",
-              key,
-              [value class],
-              [value isKindOfClass:[NSArray class]] ? (unsigned long)[value count] : 0UL,
-              [value isKindOfClass:[NSArray class]] && [value count] > 0 ? [value firstObject] : (id)@"<none>");
-    }
-    if ([BHTSettings boolForKey:@"perma_snooze_topics"] &&
-        keyMatches &&
-        [value isKindOfClass:[NSArray class]]) {
-        NSMutableArray* extended = [NSMutableArray arrayWithCapacity:[value count]];
-        for (id entry in value) {
-            [extended addObject:NFBTopicSnoozeIsExpired(entry) ? NFBExtendSnoozeEntry(entry) : entry];
+- (void)handleWillEnterForeground {
+    if (NFBPermaSnoozeEnabled()) {
+        if (NFBPermaSnoozeDebug()) {
+            NSLog(@"[NFBPermaSnooze] handleWillEnterForeground suppressed");
         }
-        value = extended;
+        return;
+    }
+    %orig;
+}
+
+%end
+
+// Layer 3: account-defaults storage. The provider reads/writes the four
+// keys above through this class. On read we return a far-future
+// activation date (so activated_at + period is always in the future)
+// and pass topic/country ids through unchanged. On write we still call
+// %orig so stock state is preserved; the far-future date is only ever
+// returned in-memory, never persisted.
+%hook TFSAccountUserDefaults
+
+- (id)objectForKey:(id)key {
+    id value = %orig;
+    if (!NFBPermaSnoozeEnabled()) {
+        return value;
+    }
+    if (NFBPermaSnoozeIsActivatedAtKey(key)) {
+        if (NFBPermaSnoozeDebug()) {
+            NSLog(@"[NFBPermaSnooze] objectForKey activated_at -> far-future (was %@)", value);
+        }
+        // Only override when a filter is actually active. When nothing
+        // is snoozed the stored value is nil/equal-to-epoch and the
+        // coordinator must still see "inactive".
+        if (value == nil) {
+            return value;
+        }
+        return NFBPermaSnoozeFarFuture();
+    }
+    if ((NFBPermaSnoozeIsTopicKey(key) || NFBPermaSnoozeIsCountryKey(key)) &&
+        NFBPermaSnoozeDebug()) {
+        NSLog(@"[NFBPermaSnooze] objectForKey %@ = %@", key, value);
     }
     return value;
+}
+
+- (void)setObject:(id)value forKey:(id)key {
+    if (NFBPermaSnoozeDebug() &&
+        (NFBPermaSnoozeIsTopicKey(key) || NFBPermaSnoozeIsCountryKey(key) ||
+         NFBPermaSnoozeIsActivatedAtKey(key))) {
+        NSLog(@"[NFBPermaSnooze] setObject %@ = %@", key, value);
+    }
+    %orig;
 }
 
 %end

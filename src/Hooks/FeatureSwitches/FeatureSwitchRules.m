@@ -8,6 +8,26 @@ NSArray<BHTFeatureSwitchRule*>* BHTFeatureSwitchRules(void) {
     dispatch_once(&once, ^{
         rules = @[
 
+            // Permanent topic snooze (perma_snooze_topics). X 12.53 auto-
+            // resets the snoozed/filtered timeline after
+            // co_timeline_reset_period_minutes (stock 1440 = 24h), and
+            // optionally on app background/start. Forcing the period to
+            // ~100 years and both resets off keeps a snooze alive until
+            // the user unsnoozes it or turns this setting off. The
+            // activated_at timestamp itself is never rewritten; the
+            // matching getter/storage hooks in HideUI.x cover Swift
+            // callers that bypass these feature-switch objects.
+            BHTSettingSwitches(@[
+                @"co_timeline_reset_period_minutes",
+            ],
+                               @"perma_snooze_topics", @52560000, nil),
+            BHTSettingSwitches(@[
+                @"co_timeline_reset_on_app_background",
+                @"co_timeline_reset_on_app_start",
+                @"co_timeline_show_autoreset_text",
+            ],
+                               @"perma_snooze_topics", @NO, nil),
+
             // Custom timelines overrides
             BHTSettingSwitches(@[
                 @"hometimeline_pinned_tabs_topics_enabled",
