@@ -445,7 +445,13 @@ static NSDictionary<NSString*, NSDictionary*>* BHTSettingsPages(void) {
                         @"key": @"hide_trend_videos",
                         @"default": @NO,
                         @"type": @"toggle"
-                    }
+                    },
+                    @{@"key": @"perma_snooze_topics",
+                      @"default": @NO,
+                      @"type": @"toggle"},
+                    @{@"key": @"perma_snooze_debug",
+                      @"default": @NO,
+                      @"type": @"toggle"}
                 ]
             },
             @"branding": @{

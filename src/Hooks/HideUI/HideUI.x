@@ -145,6 +145,129 @@
 
 %end
 
+// MARK: - Permanent topic snooze
+//
+// X snoozes topics client-side: the For You sheet stores topic IDs with a
+// 24-hour expiry (snoozeTopicsMenuQuery lists the topics) and every
+// HomeTimeline request sends them as negated topicIds. The server never
+// sees the duration. Re-asserting the expiry far in the future from these
+// two call sites makes a snooze effectively permanent while the setting
+// is on; turning the setting off restores stock behaviour.
+
+// Far-future expiry (~100 years). Fresh snoozes are written with this
+// value, and expired stock snoozes are extended when read.
+static NSDate* NFBPermaSnoozeExpiry(void) {
+    return [NSDate dateWithTimeIntervalSinceNow:3155760000.0];
+}
+
+static BOOL NFBTopicSnoozeIsExpired(id entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSDictionary* dict = (NSDictionary*)entry;
+    id expires = dict[@"expiresAt"] ?: dict[@"expiry"] ?: dict[@"expires"];
+    if ([expires isKindOfClass:[NSDate class]]) {
+        return [(NSDate*)expires timeIntervalSinceNow] < 0;
+    }
+    if ([expires isKindOfClass:[NSNumber class]]) {
+        NSTimeInterval value = [(NSNumber*)expires doubleValue];
+        // Seconds since 1970, or milliseconds since 1970.
+        if (value > 1e12) {
+            value /= 1000.0;
+        }
+        return value < [[NSDate date] timeIntervalSince1970];
+    }
+    if ([expires isKindOfClass:[NSString class]]) {
+        NSDateFormatter* iso = [[NSDateFormatter alloc] init];
+        iso.locale = [[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"];
+        iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ss.SSSZ";
+        NSDate* parsed = [iso dateFromString:(NSString*)expires];
+        if (!parsed) {
+            iso.dateFormat = @"yyyy-MM-dd'T'HH:mm:ssZ";
+            parsed = [iso dateFromString:(NSString*)expires];
+        }
+        return parsed ? [parsed timeIntervalSinceNow] < 0 : NO;
+    }
+    return NO;
+}
+
+static id NFBExtendSnoozeEntry(id entry) {
+    if (![entry isKindOfClass:[NSDictionary class]]) {
+        return entry;
+    }
+    NSMutableDictionary* copy = [(NSDictionary*)entry mutableCopy];
+    NSDate* farFuture = NFBPermaSnoozeExpiry();
+    for (NSString* key in @[ @"expiresAt", @"expiry", @"expires", @"endDate", @"until" ]) {
+        id existing = copy[key];
+        if (!existing) {
+            continue;
+        }
+        if ([existing isKindOfClass:[NSDate class]]) {
+            copy[key] = farFuture;
+        } else if ([existing isKindOfClass:[NSNumber class]]) {
+            NSTimeInterval value = [(NSNumber*)existing doubleValue];
+            copy[key] = @(value > 1e12 ? [farFuture timeIntervalSince1970] * 1000.0
+                                       : [farFuture timeIntervalSince1970]);
+        } else if ([existing isKindOfClass:[NSString class]]) {
+            NSISO8601DateFormatter* iso = [[NSISO8601DateFormatter alloc] init];
+            copy[key] = [iso stringFromDate:farFuture];
+        }
+    }
+    return copy;
+}
+
+// The snooze sheet writes {topicId, expiresAt} entries and reads them
+// back through NSUserDefaults. Extend the expiry on both paths so a
+// snooze picked in the sheet never lapses.
+// Debug: enable the perma_snooze_debug toggle to log every matching
+// write/read to the device console. Remove before shipping.
+%hook NSUserDefaults
+
+- (void)setObject:(id)value forKey:(NSString*)key {
+    BOOL keyMatches = [key localizedCaseInsensitiveContainsString:@"snooze"];
+    if (keyMatches && [BHTSettings boolForKey:@"perma_snooze_debug"]) {
+        NSLog(@"[NFBPermaSnooze] setObject key=%@ valueClass=%@ count=%lu first=%@",
+              key,
+              [value class],
+              [value isKindOfClass:[NSArray class]] ? (unsigned long)[value count] : 0UL,
+              [value isKindOfClass:[NSArray class]] && [value count] > 0 ? [value firstObject] : (id)@"<none>");
+    }
+    if ([BHTSettings boolForKey:@"perma_snooze_topics"] &&
+        keyMatches &&
+        [value isKindOfClass:[NSArray class]]) {
+        NSMutableArray* extended = [NSMutableArray arrayWithCapacity:[value count]];
+        for (id entry in value) {
+            [extended addObject:NFBExtendSnoozeEntry(entry)];
+        }
+        value = extended;
+    }
+    %orig;
+}
+
+- (id)objectForKey:(NSString*)key {
+    id value = %orig;
+    BOOL keyMatches = [key localizedCaseInsensitiveContainsString:@"snooze"];
+    if (keyMatches && [BHTSettings boolForKey:@"perma_snooze_debug"]) {
+        NSLog(@"[NFBPermaSnooze] objectForKey key=%@ valueClass=%@ count=%lu first=%@",
+              key,
+              [value class],
+              [value isKindOfClass:[NSArray class]] ? (unsigned long)[value count] : 0UL,
+              [value isKindOfClass:[NSArray class]] && [value count] > 0 ? [value firstObject] : (id)@"<none>");
+    }
+    if ([BHTSettings boolForKey:@"perma_snooze_topics"] &&
+        keyMatches &&
+        [value isKindOfClass:[NSArray class]]) {
+        NSMutableArray* extended = [NSMutableArray arrayWithCapacity:[value count]];
+        for (id entry in value) {
+            [extended addObject:NFBTopicSnoozeIsExpired(entry) ? NFBExtendSnoozeEntry(entry) : entry];
+        }
+        value = extended;
+    }
+    return value;
+}
+
+%end
+
 // MARK: - No Subscribe button
 
 // Every Subscribe surface — the profile button provider (and its answers that

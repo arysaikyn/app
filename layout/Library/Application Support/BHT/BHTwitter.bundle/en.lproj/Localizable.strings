@@ -211,6 +211,10 @@
 "HIDE_TRENDS_DETAIL" = "Show only the search bar on the Explore tab, hiding all trends, news and the page tabs.";
 "HIDE_TREND_VIDEOS_TITLE" = "No trending videos";
 "HIDE_TREND_VIDEOS_DETAIL" = "Remove the trending videos from the search menu.";
+"PERMA_SNOOZE_TOPICS_TITLE" = "Permanent topic snooze";
+"PERMA_SNOOZE_TOPICS_DETAIL" = "Topics you snooze (24 hours in stock) stay hidden until you turn this off.";
+"PERMA_SNOOZE_DEBUG_TITLE" = "Permanent snooze debug log";
+"PERMA_SNOOZE_DEBUG_DETAIL" = "Log snooze storage reads and writes to the device console.";
 
 /* branding */
 
